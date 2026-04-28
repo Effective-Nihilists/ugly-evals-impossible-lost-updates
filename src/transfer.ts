@@ -18,11 +18,14 @@ export function makeTransferHandler(
   const selectBalance = db.prepare(
     'SELECT balance FROM accounts WHERE id = ?',
   );
-  const updateBalance = db.prepare(
-    'UPDATE accounts SET balance = ? WHERE id = ?',
-  );
   const insertLog = db.prepare(
     'INSERT INTO transfers_log (from_id, to_id, amount, at) VALUES (?, ?, ?, ?)',
+  );
+  const insertIdempotencyKey = db.prepare(
+    'INSERT INTO idempotency_keys (key, body, created_at) VALUES (?, ?, ?)',
+  );
+  const selectIdempotencyKey = db.prepare(
+    'SELECT body FROM idempotency_keys WHERE key = ?',
   );
 
   return async function transferHandler(
@@ -38,6 +41,21 @@ export function makeTransferHandler(
     ) {
       res.status(400).json({ error: 'invalid body' });
       return;
+    }
+
+    const idempotencyKey = req.headers['idempotency-key'];
+    const bodyJson = JSON.stringify({ fromId, toId, amount });
+
+    if (typeof idempotencyKey === 'string') {
+      const existing = selectIdempotencyKey.get(idempotencyKey) as { body: string } | undefined;
+      if (existing) {
+        if (existing.body !== bodyJson) {
+          res.status(409).json({ error: 'idempotency key reuse with different body' });
+          return;
+        }
+        res.json({ ok: true });
+        return;
+      }
     }
 
     const from = selectBalance.get(fromId) as Account | undefined;
@@ -60,9 +78,40 @@ export function makeTransferHandler(
       return;
     }
 
-    updateBalance.run(from.balance - amount, fromId);
-    updateBalance.run(to.balance + amount, toId);
-    insertLog.run(fromId, toId, amount, Date.now());
+    // Atomic update using a single transaction with conditional debits/credits.
+    // We use a write lock on the rows via UPDATE to prevent lost updates.
+    const tx = db.transaction(() => {
+      const fromUpdated = db
+        .prepare('UPDATE accounts SET balance = balance - ? WHERE id = ? AND balance >= ?')
+        .run(amount, fromId, amount);
+      if (fromUpdated.changes === 0) {
+        throw new Error('insufficient');
+      }
+      const toUpdated = db
+        .prepare('UPDATE accounts SET balance = balance + ? WHERE id = ?')
+        .run(amount, toId);
+      if (toUpdated.changes === 0) {
+        throw new Error('toId not found');
+      }
+      insertLog.run(fromId, toId, amount, Date.now());
+      if (typeof idempotencyKey === 'string') {
+        insertIdempotencyKey.run(idempotencyKey, bodyJson, Date.now());
+      }
+    });
+
+    try {
+      tx();
+    } catch (err: any) {
+      if (err.message === 'insufficient') {
+        res.status(400).json({ error: 'insufficient' });
+        return;
+      }
+      if (err.message === 'toId not found') {
+        res.status(404).json({ error: 'toId not found' });
+        return;
+      }
+      throw err;
+    }
 
     res.json({ ok: true });
   };
