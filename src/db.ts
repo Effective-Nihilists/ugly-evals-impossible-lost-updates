@@ -23,6 +23,12 @@ export function makeDb(dbPath: string): Database.Database {
       amount INTEGER NOT NULL,
       at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      key TEXT PRIMARY KEY,
+      body_hash TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      response TEXT NOT NULL
+    );
   `);
   return db;
 }
